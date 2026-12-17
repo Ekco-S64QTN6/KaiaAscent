@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# KAIA // ASCENT: run the game from its own folder, in its own venv.
+#   ./kaia-ascent                     play
+#   ./kaia-ascent --install-desktop   add it, with its icon, to your applications menu
+cd "$(dirname "$(readlink -f "$0")")" || exit 1
+if [ "${1:-}" = "--install-desktop" ]; then
+    d=${XDG_DATA_HOME:-$HOME/.local/share}
+    mkdir -p "$d/applications" "$d/icons/hicolor/256x256/apps"
+    cp assets/icon/kaia-ascent.png "$d/icons/hicolor/256x256/apps/kaia-ascent.png"
+    printf '%s\n' \
+        "[Desktop Entry]" \
+        "Type=Application" \
+        "Name=KAIA // ASCENT" \
+        "GenericName=First-person shooter" \
+        "Comment=Climb the NOX Spire and pull the plug on HEGEMON" \
+        "Exec=\"$PWD/kaia-ascent\"" \
+        "Path=$PWD" \
+        "Icon=kaia-ascent" \
+        "Terminal=false" \
+        "Categories=Game;ActionGame;" \
+        "StartupWMClass=kaia-ascent" > "$d/applications/kaia-ascent.desktop"
+    if command -v update-desktop-database >/dev/null; then
+        update-desktop-database -q "$d/applications" || true
+    fi
+    echo "KAIA // ASCENT is in your applications menu: $d/applications/kaia-ascent.desktop"
+    exit 0
+fi
+if [ ! -x venv/bin/python ]; then
+    python3 -m venv venv && venv/bin/pip install -q -r requirements.txt || exit 1
+fi
+exec venv/bin/python -m kaia_ascent "$@"

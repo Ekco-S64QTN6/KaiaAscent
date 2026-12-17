@@ -1,0 +1,32 @@
+{
+ "voice": {
+  "name": "bf_emma",
+  "lang": "b",
+  "semitones": -1.0
+ },
+ "variant": "a",
+ "speed": {
+  "grim": 0.84,
+  "sad": 0.82,
+  "serious": 0.86,
+  "worried": 0.88,
+  "neutral": 0.88,
+  "curious": 0.88,
+  "warm": 0.85,
+  "confident": 0.89,
+  "smirk": 0.89,
+  "happy": 0.9,
+  "frustrated": 0.9,
+  "angry": 0.93
+ },
+ "pause": {
+  ".": 0.42,
+  "!": 0.36,
+  "?": 0.46,
+  "...": 0.66,
+  ",": 0.17,
+  ";": 0.3,
+  ":": 0.28,
+  "-": 0.22
+ }
+}
