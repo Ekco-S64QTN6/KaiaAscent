@@ -23,7 +23,8 @@ P = {k: np.array(v, np.float32) for k, v in RIG.items() if not k.startswith("_")
 FACE_W = abs(P["cheekL"][0] - P["cheekR"][0])
 FACE_H = P["chin"][1] - P["forehead"][1]
 FS = FACE_W / 0.40
-IRIS_R = float(np.hypot(*(P["irisR_edge"] - P["irisR"])))
+IRIS = {k: float(np.hypot(*(P[f"iris{k}_edge"] - P[f"iris{k}"]))) for k in "RL"}
+ASPECT = RIG["_size"][0] / RIG["_size"][1]
 
 
 def smoothstep(e0, e1, x):
@@ -97,11 +98,9 @@ class Portrait:
         self.f_under = G(P["eyeR_bot"] + [0, 0.014 * F], (0.05, 0.02)) + G(P["eyeL_bot"] + [0, 0.014 * F], (0.05, 0.02))
         self.f_cheeks = (G(P["eyeR_bot"] + [-0.01 * F, 0.06 * F], (0.06, 0.045))
                          + G(P["eyeL_bot"] + [0.01 * F, 0.06 * F], (0.06, 0.045)))
-        self.f_mR = G(P["mouth_R"], (0.04, 0.03))
-        self.f_mL = G(P["mouth_L"], (0.04, 0.03))
-        self.f_rR = G(P["mouth_R"], (0.03, 0.028))
-        self.f_rL = G(P["mouth_L"], (0.03, 0.028))
-        m = 0.03
+        self.f_mR = G(P["mouth_R"], (0.052, 0.044))
+        self.f_mL = G(P["mouth_L"], (0.052, 0.044))
+        m = 0.055
         self.eyes = []
         for side in "RL":
             o, i = P[f"eye{side}_outer"], P[f"eye{side}_inner"]
@@ -110,7 +109,7 @@ class Portrait:
             if bx is not None:
                 self.eyes.append((side, bx))
         mR, mL = P["mouth_R"], P["mouth_L"]
-        self.mouth_box = _box(px, py, mR[0] - m, mL[0] + m, P["lip_top"][1] - m, chin[1] + 0.07)
+        self.mouth_box = _box(px, py, mR[0] - 0.13, mL[0] + 0.13, P["lip_top"][1] - 0.065, chin[1] + 0.07)
         self.out_fade = smoothstep(1.0, 0.86, py)
         self.col_hash = None
 
@@ -135,77 +134,93 @@ class Portrait:
         dx = min(inner, 0.0) * -0.009 * F * (self.f_innerR - self.f_innerL)
         dy -= s["wide"] * 0.008 * F * self.f_wide
         dy -= s["squint"] * 0.009 * F * self.f_under
-        dy -= max(s["smile"], 0.0) * 0.009 * F * self.f_cheeks
-        smR, smL = s["smile"] - s["smileAsym"], s["smile"] + s["smileAsym"]
-        dx = dx - max(smR, 0.0) * 0.008 * F * self.f_mR + max(smL, 0.0) * 0.008 * F * self.f_mL
-        dy = dy - smR * 0.019 * F * self.f_mR - smL * 0.019 * F * self.f_mL
-        rnd = s.get("round", 0.0)
-        if rnd:
-            dx = dx + rnd * 0.017 * F * (self.f_rR - self.f_rL)
-            dy = dy - rnd * 0.004 * F * (self.f_rR + self.f_rL)
+        # Round/spread act on width without turning each vowel into a smile.
+        smile = np.clip(s["smile"], -1.0, 1.0)
+        dy -= max(smile, 0.0) * 0.009 * F * self.f_cheeks
+        smR, smL = np.clip([smile - s["smileAsym"], smile + s["smileAsym"]], -1.0, 1.0)
+        rnd, spread = s.get("round", 0.0), s.get("spread", 0.0)
+        smR *= 1 - 0.40 * rnd
+        smL *= 1 - 0.40 * rnd
+        bias = 0.008 * spread - 0.013 * rnd
+        dx -= (max(smR, 0.0) * 0.009 + bias) * F * self.f_mR
+        dx += (max(smL, 0.0) * 0.009 + bias) * F * self.f_mL
+        dy -= 0.021 * F * (smR * self.f_mR + smL * self.f_mL)
         qx = qx - dx
         qy = qy - dy
         interior = np.zeros_like(px)
-        teeth = np.zeros_like(px)
+        cavity = np.zeros_like(px)
         open_ = s["mouthOpen"]
-        if open_ > 0.002 and self.mouth_box is not None:
+        if open_ > 0.001 and self.mouth_box is not None:
             rs, cs = self.mouth_box
-            x, y = qx[rs, cs], qy[rs, cs].copy()
+            x, y = qx[rs, cs], qy[rs, cs]
             mR, mL, mid = P["mouth_R"], P["mouth_L"], P["lip_upper_in"]
-            chin = P["chin"]
+            cx, hw = (mR[0] + mL[0]) * 0.5, (mL[0] - mR[0]) * 0.5
+            u = (x - cx) / hw
+            shape = np.maximum(0.0, 1 - (u / (0.94 - 0.21 * rnd + 0.04 * spread)) ** 2)
+            arch = shape * (1.55 - 0.55 * shape)
             lip = quad3(x, mR, mid, mL)
-            cx = (mR[0] + mL[0]) * 0.5
-            hw = (mL[0] - mR[0]) * 0.5 * 0.82 * (1 - 0.45 * rnd)
-            prof = np.sqrt(np.maximum(0.0, 1 - ((x - cx) / hw) ** 2))
-            below = y > lip - 0.001 * F
-            depth = smoothstep(lip, chin[1], y)
-            # the lower lip drops; the skin under it takes up the movement, and the chin hardly moves (a quarter
-            # as far), so her face doesn't slide down into her neck
-            carry = 1 - 0.75 * depth
-            sdist = (open_ * 0.07 * F * (prof + (1 - prof) * depth) * carry
-                     * np.exp(-((x - cx) / (0.4 * FACE_W)) ** 2)
-                     * (1 - smoothstep(chin[1] - 0.005 * F, chin[1] + 0.035 * F, y)))
-            sy = y - sdist
-            inside = below & (sy < lip)
-            tt = (y - lip) / np.maximum(sdist, 1e-4)
-            interior[rs, cs] = np.where(inside, smoothstep(0, 0.25, prof) * smoothstep(0, 0.08, tt)
-                                        * smoothstep(1, 0.85, tt), 0)
-            teeth[rs, cs] = np.where(inside, smoothstep(0.02, 0.1, tt) * smoothstep(0.32, 0.18, tt)
-                                     * smoothstep(0.35, 0.7, prof), 0)
-            sy = np.where(inside, lip, sy)
-            qy[rs, cs] = np.where(below, sy, y)
-        lash = np.zeros_like(px)
-        eyemask = np.zeros_like(px)
+            gap = np.maximum(0, quad3(x, mR, P["lip_lower_in"], mL) - lip)
+            part = open_ * np.clip((P["lip_bot"][1] - P["lip_top"][1]) * 0.88, 0.042 * F, 0.059 * F)
+            lift = part * arch * (0.18 + 0.09 * spread)
+            drop = part * arch - lift
+            top, bottom = lip - lift, lip + gap + drop
+            # The lips take most of the motion. Fall off to the jaw, then to zero at the neck.
+            depth = smoothstep(0.0, 0.090 * F, y - bottom)
+            jaw = part * 0.18 * np.exp(-(u / 1.55) ** 2) * (1 - smoothstep(1.6, 2.5, np.abs(u)))
+            lower = (drop + (jaw - drop) * depth) * (1 - smoothstep(P["chin"][1] - 0.012 * F, P["chin"][1] + 0.047 * F, y))
+            upper = lift * (1 - smoothstep(0.0, 0.044 * F, top - y))
+            h = np.maximum(0.0001, bottom - top)
+            t = np.clip((y - top) / h, 0, 1)
+            aa = 0.0024 * F
+            interior[rs, cs] = (smoothstep(0, aa, np.minimum(y - top, bottom - y)) * smoothstep(0, 0.16, arch)
+                                * smoothstep(0, 0.11, open_))
+            edge = np.minimum(0.009 * F, h * 0.45) * (1 - 0.44 * u * u)
+            enamel = (smoothstep(0, aa, y - top) * (1 - smoothstep(edge - aa, edge + aa, y - top))
+                      * (1 - smoothstep(0.34, 0.79, np.abs(u))) * (1 - 0.62 * rnd))
+            tongue = np.exp(-((t - 0.83) / 0.20) ** 2 - (u / 0.53) ** 2)
+            cavity[rs, cs] = 0.027 + 0.105 * tongue + (0.33 + 0.17 * spread) * enamel
+            qy[rs, cs] = np.where(y < top, y + upper, np.where(y > bottom, y - lower, lip + gap * t))
+
+        # Reconstruct the lid from the local socket before shifting the gaze.
+        lids = []
         for side, (rs, cs) in self.eyes:
-            closure = s["lidR"] if side == "R" else s["lidL"]
-            o, i = P[f"eye{side}_outer"], P[f"eye{side}_inner"]
+            closure = s["lid" + side]
+            outer, inner = P[f"eye{side}_outer"], P[f"eye{side}_inner"]
             top, bot = P[f"eye{side}_top"], P[f"eye{side}_bot"]
             x, y = qx[rs, cs], qy[rs, cs]
-            xmin, xmax = min(o[0], i[0]), max(o[0], i[0])
-            mx = smoothstep(xmin - 0.002 * F, xmin + 0.008 * F, x) * smoothstep(xmax + 0.002 * F, xmax - 0.008 * F, x)
-            topy = quad3(x, o, top, i) - 0.002 * F
-            boty = quad3(x, o, bot, i)
-            lid = topy + (boty - topy) * closure
-            band = 0.022 * F
-            btop = topy - band
-            upper = (y > btop) & (y < lid)
-            sy = btop + (y - btop) * band / np.maximum(lid - btop, 1e-4)
-            ny = np.where(upper, y + (sy - y) * mx, y)
-            ineye = (y >= lid) & (y < boty)
-            ie = np.where(ineye, mx * smoothstep(lid, lid + 0.004 * F, y) * smoothstep(boty + 0.001 * F, boty - 0.004 * F, y), 0)
-            nx = x - s["gazeX"] * IRIS_R * 0.55 * ie
-            ny = ny - s["gazeY"] * IRIS_R * 0.30 * ie
-            eyemask[rs, cs] = np.maximum(eyemask[rs, cs], ie)
-            lash[rs, cs] += mx * smoothstep(0.08, 0.45, closure) * np.exp(-((y - lid) / (0.0035 * F)) ** 2) * 0.55
-            qx[rs, cs] = nx
-            qy[rs, cs] = ny
+            xmin, xmax = sorted((outer[0], inner[0]))
+            edge = np.minimum(x - xmin, xmax - x) / (xmax - xmin)
+            ends = smoothstep(-0.075, 0.115, edge)
+            topy = quad3(x, outer, top, inner) - 0.003 * F
+            boty = np.maximum(topy, quad3(x, outer, bot, inner) + 0.002 * F)
+            travel = closure * (boty - topy)
+            hi, lo = topy + 0.84 * travel, boty - 0.16 * travel
+            aa = 0.0026 * F
+            visible = ends * smoothstep(0.0, aa * 1.6, np.minimum(y - hi, lo - y))
+            coverage = smoothstep(-0.024 * F, -0.003 * F, y - topy) * (1 - smoothstep(0.001 * F, 0.009 * F, y - boty))
+            blend = ends * coverage * smoothstep(0.0, 0.36, closure) * (1 - visible)
+            shade = 0.70 + 0.28 * np.exp(-((y - hi + 0.011 * F) / (0.008 * F)) ** 2)
+            shade *= 1 - 0.22 * np.exp(-((y - hi + 0.022 * F) / (0.0045 * F)) ** 2)
+            lash = np.exp(-((y - hi) / (0.0042 * F)) ** 2) * ends * smoothstep(0, 0.22, closure)
+            light = self.sample(x, topy - 0.016 * F)[..., 0] * 0.46 + self.sample(x, boty + 0.019 * F)[..., 0] * 0.54
+            lids.append((rs, cs, blend, light * shade, lash, visible))
+            reach = smoothstep(0.0, 0.28, edge) * smoothstep(-aa, aa * 1.7, np.minimum(y - topy, boty - y))
+            reach *= 1 - smoothstep(0.82, 1.0, closure)
+            radius = IRIS[side]
+            qx[rs, cs] -= s["gazeX"] * radius * 0.56 * reach
+            qy[rs, cs] -= s["gazeY"] * radius * 0.31 * ASPECT * reach
+
         smp = self.sample(qx, qy)
+        for rs, cs, blend, skin, lash, visible in lids:
+            patch = smp[rs, cs]
+            patch[..., 0] += (skin - patch[..., 0]) * blend
+            patch[..., 1] *= (1 - smoothstep(0.0, 0.3, visible) * 0.85) * (1 - blend)
         L = smp[..., 0] * self.exposure
         L = np.clip((np.power(np.maximum(L, 0), 0.85) - 0.1) * 1.38, 0, 1.25)
-        L = L * (1 - lash)
-        L = L + (0.035 - L) * interior
-        L = L + (0.55 - L) * teeth * interior * 0.8
-        key = smp[..., 1] * (1 - smoothstep(0.0, 0.3, eyemask) * 0.85)
+        for rs, cs, _, _, lash, _ in lids:
+            L[rs, cs] *= 1 - 0.86 * lash
+        L += (cavity - L) * interior
+        key = smp[..., 1] * (1 - interior)
         if self.col_hash is None:
             col = np.floor(qx * 150)
             self.col_hash = (np.sin(col * 12.9898) * 43758.5453) % 1.0
@@ -327,8 +342,12 @@ class Spring:
         self.v = 0.0
 
     def step(self, w, dt):
-        self.v += (-2 * w * self.v - w * w * (self.x - self.t)) * dt
-        self.x += self.v * dt
+        # Exact critically damped update, independent of the render cadence.
+        x0 = self.x - self.t
+        k = self.v + w * x0
+        decay = math.exp(-w * dt)
+        self.x = self.t + (x0 + k * dt) * decay
+        self.v = (self.v - w * k * dt) * decay
 
 
 class Animator:
@@ -346,6 +365,7 @@ class Animator:
         self.blink_double = False
         self.sacc = [0.0, 0.0]
         self.sacc_next = 0.5
+        self.fixation = [Spring(), Spring()]
         self.breath = 0.0
         self.flow = 0.0
         self.reactions: list = []
@@ -387,9 +407,8 @@ class Animator:
                 self.springs["pitch"].v += self.rng.uniform(0.04, 0.1)
             return
         o, r, sp = shape
-        k = self.rng.uniform(0.85, 1.1)
         self.shape_open = o
-        self.mouth["open"].t = o * k
+        self.mouth["open"].t = o
         self.mouth["round"].t = r
         self.mouth["spread"].t = sp
 
@@ -407,17 +426,19 @@ class Animator:
         if self.blink_start < 0:
             return 0.0
         sp = self.preset["blinkSpeed"]
-        close, hold, open_ = 0.07 / sp, 0.035 / sp, 0.16 / sp
+        close, hold, open_ = 0.092 / sp, 0.044 / sp, 0.172 / sp
         t = self.time - self.blink_start
+        if t <= 0:
+            return 0.0
         if t < close:
-            return (t / close) ** 2
+            return smoothstep(0, close, t)
         if t < close + hold:
             return 1.0
         if t < close + hold + open_:
-            return 1 - ((t - close - hold) / open_) ** 0.6
+            return 1 - smoothstep(0, open_, t - close - hold)
         if self.blink_double:
             self.blink_double = False
-            self.blink_start = self.time + 0.05
+            self.blink_start = self.time + 0.095
             return 0.0
         self.blink_start = -1.0
         return 0.0
@@ -426,13 +447,10 @@ class Animator:
         dt = max(0.0, min(dt, 0.1))
         self.time += dt
         P_ = self.preset
-        sub = max(1, int(dt / 0.01))
-        h = dt / sub
-        for _ in range(sub):
-            for k, s in self.springs.items():
-                s.step(OMEGA[SPRING_GROUP[k]], h)
-            for s in self.mouth.values():
-                s.step(30.0, h)
+        for k, s in self.springs.items():
+            s.step(OMEGA[SPRING_GROUP[k]], dt)
+        for key, s in self.mouth.items():
+            s.step(54.0 if key == "open" and s.t == 0 else 30.0, dt)
         if self.talking > 0:
             self.talking -= dt
             if self.talking <= 0:
@@ -458,7 +476,7 @@ class Animator:
         sway_pitch = math.sin(tt * 0.19 + 0.7) * 0.07 * e
         if self.time >= self.sacc_next:
             glance = self.rng.random() < 0.18 * P_["saccade"]
-            r = 0.45 if glance else 0.12
+            r = (0.37 if glance else 0.09) * min(1.0, P_["saccade"])
             self.sacc = [self.rng.uniform(-r, r), self.rng.uniform(-r * 0.5, r * 0.5)]
             self.sacc_next = self.time + (self.rng.uniform(0.6, 1.4) if glance else self.rng.uniform(0.4, 2.6)) / max(0.3, P_["saccade"])
         if self.time >= self.blink_next and self.blink_start < 0:
@@ -469,15 +487,19 @@ class Animator:
         gx, gy = S("gazeX") + self.sacc[0], S("gazeY") + self.sacc[1]
         if self.look and self.time < self.look[2]:
             gx, gy = self.look[0], self.look[1]
-        base_lid = max(0.0, min(0.95, S("lid") + max(0.0, gy) * 0.22 - A("wide") * 0.1))
+        for spring, target in zip(self.fixation, (gx, gy)):
+            spring.t = max(-1.0, min(1.0, target))
+            spring.step(20.0, dt)
+        gx, gy = (spring.x for spring in self.fixation)
+        base_lid = max(0.0, min(1.0, S("lid") + gy * 0.17 - A("wide") * 0.1 + S("squint") * 0.12))
         lid = base_lid + (1 - base_lid) * blink
         talk = self.mouth["open"].x
         self.flow += dt * 6 * (S("flowSpeed") + A("flowSpeed"))
         return dict(
             browRaise=S("browRaise") + A("browRaise"), browInner=S("browInner") + A("browInner"),
-            browAsym=S("browAsym"), lidR=min(1.0, max(0.0, lid + S("lidAsym"))),
-            lidL=min(1.0, max(0.0, lid - S("lidAsym"))), wide=S("wide") + A("wide"), squint=S("squint") + A("squint"),
-            smile=S("smile") + A("smile") + self.mouth["spread"].x * 0.32,
+            browAsym=S("browAsym"), lidR=min(1.0, max(0.0, lid + S("lidAsym") * (1 - blink))),
+            lidL=min(1.0, max(0.0, lid - S("lidAsym") * (1 - blink))), wide=S("wide") + A("wide"), squint=S("squint") + A("squint"),
+            smile=S("smile") + A("smile"), spread=self.mouth["spread"].x,
             smileAsym=S("smileAsym"), mouthOpen=max(0.0, min(1.0, S("mouthOpen") + A("mouthOpen") + min(TALK_MAX, talk * 0.8))),
             round=max(0.0, min(1.0, self.mouth["round"].x)),
             gazeX=gx, gazeY=gy, roll=S("roll") + sway_roll, yaw=S("yaw") + sway_yaw, pitch=S("pitch") + sway_pitch,
