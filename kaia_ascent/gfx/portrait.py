@@ -23,8 +23,26 @@ P = {k: np.array(v, np.float32) for k, v in RIG.items() if not k.startswith("_")
 FACE_W = abs(P["cheekL"][0] - P["cheekR"][0])
 FACE_H = P["chin"][1] - P["forehead"][1]
 FS = FACE_W / 0.40
-IRIS = {k: float(np.hypot(*(P[f"iris{k}_edge"] - P[f"iris{k}"]))) for k in "RL"}
 ASPECT = RIG["_size"][0] / RIG["_size"][1]
+METRIC = np.array([1, ASPECT], np.float32)
+IRIS = {k: float(np.hypot(*((P[f"iris{k}_edge"] - P[f"iris{k}"]) / METRIC))) for k in "RL"}
+# Unit vectors in image pixels, then converted back to UV for texture sampling.
+CENTER = (P["mouth_R"] + P["mouth_L"]) * .5
+HALF = (P["mouth_L"] - CENTER) / METRIC
+WIDTH = np.linalg.norm(HALF)
+TX, TY = HALF / WIDTH
+ACROSS = np.array([TX, TY], np.float32) * METRIC
+DOWN = np.array([-TY, TX], np.float32) * METRIC
+
+
+def lip_point(key):
+    x, y = (P[key] - CENTER) / METRIC
+    return (TX * x + TY * y) / WIDTH, TX * y - TY * x
+
+
+UPPER = lip_point("lip_upper_in")
+LOWER = lip_point("lip_lower_in")
+LIP_HEIGHT = lip_point("lip_bot")[1] - lip_point("lip_top")[1]
 
 
 def smoothstep(e0, e1, x):
@@ -121,8 +139,8 @@ class Portrait:
         ang = -s["roll"] * wh
         ox, oy = px - self.pivot[0], py - self.pivot[1]
         ca, sa = np.cos(ang), np.sin(ang)
-        qx = self.pivot[0] + ca * ox - sa * oy
-        qy = self.pivot[1] + sa * ox + ca * oy
+        qx = self.pivot[0] + ca * ox - sa * oy / ASPECT
+        qy = self.pivot[1] + ASPECT * sa * ox + ca * oy
         qx = qx - s["yaw"] * F * (0.016 * self.w_core + 0.005 * wh)
         qy = qy - s["pitch"] * F * (0.013 * self.w_face + 0.006 * wh)
         br = s["breath"]
@@ -142,9 +160,17 @@ class Portrait:
         smR *= 1 - 0.40 * rnd
         smL *= 1 - 0.40 * rnd
         bias = 0.008 * spread - 0.013 * rnd
-        dx -= (max(smR, 0.0) * 0.009 + bias) * F * self.f_mR
-        dx += (max(smL, 0.0) * 0.009 + bias) * F * self.f_mL
-        dy -= 0.021 * F * (smR * self.f_mR + smL * self.f_mL)
+        horizontal = F * ((max(smL, 0.0) * 0.009 + bias) * self.f_mL - (max(smR, 0.0) * 0.009 + bias) * self.f_mR)
+        vertical = -0.021 * F * (smR * self.f_mR + smL * self.f_mL)
+        if twitch := s.get("twitch", 0):
+            r = gauss(qx, qy, P["nose_R"], (.021 * F, .023 * F))
+            lft = gauss(qx, qy, P["nose_L"], (.021 * F, .023 * F))
+            bridge = gauss(qx, qy, P["nose_tip"], (.048 * F, .046 * F))
+            lip = gauss(qx, qy, P["lip_top"], (.033 * F, .024 * F))
+            horizontal += F * twitch * (.003 * lft - .004 * r - .002 * bridge)
+            vertical -= F * twitch * (.005 * r + .003 * lft + .004 * bridge + .003 * lip)
+        dx += ACROSS[0] * horizontal + DOWN[0] * vertical
+        dy += ACROSS[1] * horizontal + DOWN[1] * vertical
         qx = qx - dx
         qy = qy - dy
         interior = np.zeros_like(px)
@@ -152,22 +178,21 @@ class Portrait:
         open_ = s["mouthOpen"]
         if open_ > 0.001 and self.mouth_box is not None:
             rs, cs = self.mouth_box
-            x, y = qx[rs, cs], qy[rs, cs]
-            mR, mL, mid = P["mouth_R"], P["mouth_L"], P["lip_upper_in"]
-            cx, hw = (mR[0] + mL[0]) * 0.5, (mL[0] - mR[0]) * 0.5
-            u = (x - cx) / hw
+            x0, y0 = qx[rs, cs] - CENTER[0], (qy[rs, cs] - CENTER[1]) / ASPECT
+            u, y = (TX * x0 + TY * y0) / WIDTH, TX * y0 - TY * x0
             shape = np.maximum(0.0, 1 - (u / (0.94 - 0.21 * rnd + 0.04 * spread)) ** 2)
             arch = shape * (1.55 - 0.55 * shape)
-            lip = quad3(x, mR, mid, mL)
-            gap = np.maximum(0, quad3(x, mR, P["lip_lower_in"], mL) - lip)
-            part = open_ * np.clip((P["lip_bot"][1] - P["lip_top"][1]) * 0.88, 0.042 * F, 0.059 * F)
+            curve = np.maximum(0, 1 - u * u)
+            lip = UPPER[1] * curve / (1 - UPPER[0] ** 2)
+            gap = np.maximum(0, LOWER[1] * curve / (1 - LOWER[0] ** 2) - lip)
+            part = open_ * np.clip(LIP_HEIGHT * 0.88, 0.042 * F, 0.059 * F)
             lift = part * arch * (0.18 + 0.09 * spread)
             drop = part * arch - lift
             top, bottom = lip - lift, lip + gap + drop
             # The lips take most of the motion. Fall off to the jaw, then to zero at the neck.
             depth = smoothstep(0.0, 0.090 * F, y - bottom)
             jaw = part * 0.18 * np.exp(-(u / 1.55) ** 2) * (1 - smoothstep(1.6, 2.5, np.abs(u)))
-            lower = (drop + (jaw - drop) * depth) * (1 - smoothstep(P["chin"][1] - 0.012 * F, P["chin"][1] + 0.047 * F, y))
+            lower = (drop + (jaw - drop) * depth) * (1 - smoothstep(P["chin"][1] - 0.012 * F, P["chin"][1] + 0.047 * F, qy[rs, cs]))
             upper = lift * (1 - smoothstep(0.0, 0.044 * F, top - y))
             h = np.maximum(0.0001, bottom - top)
             t = np.clip((y - top) / h, 0, 1)
@@ -177,9 +202,12 @@ class Portrait:
             edge = np.minimum(0.009 * F, h * 0.45) * (1 - 0.44 * u * u)
             enamel = (smoothstep(0, aa, y - top) * (1 - smoothstep(edge - aa, edge + aa, y - top))
                       * (1 - smoothstep(0.34, 0.79, np.abs(u))) * (1 - 0.62 * rnd))
-            tongue = np.exp(-((t - 0.83) / 0.20) ** 2 - (u / 0.53) ** 2)
-            cavity[rs, cs] = 0.027 + 0.105 * tongue + (0.33 + 0.17 * spread) * enamel
-            qy[rs, cs] = np.where(y < top, y + upper, np.where(y > bottom, y - lower, lip + gap * t))
+            tongue = np.exp(-((t - .79 - .18 * u * u) / .19) ** 2 - (u / .51) ** 2)
+            rim = np.exp(-((bottom - y) / (.0035 * F)) ** 2 - (u / .60) ** 2)
+            cavity[rs, cs] = .038 + .174 * tongue + .080 * rim + (.36 + .17 * spread) * enamel
+            shift = np.where(y < top, upper, np.where(y > bottom, -lower, lip + gap * t - y))
+            qx[rs, cs] += DOWN[0] * shift
+            qy[rs, cs] += DOWN[1] * shift
 
         # Reconstruct the lid from the local socket before shifting the gaze.
         lids = []
@@ -350,6 +378,37 @@ class Spring:
         self.v = (self.v - w * k * dt) * decay
 
 
+GESTURES = {"wink": 1.24, "twitch": .88, "nod": 1.14, "yawn": 3.65}
+
+
+def gesture_pose(kind, t):
+    """Timing and amplitudes match kaia-animator.js."""
+    def ease(a, b):
+        u = max(0., min(1., (t - a) / (b - a)))
+        return u * u * (3 - 2 * u)
+
+    def pulse(a, b, c, d):
+        return ease(a, b) * (1 - ease(c, d))
+
+    if kind == "twitch":
+        nose = pulse(0, .12, .16, .34) + .72 * pulse(.32, .43, .49, .70)
+        cheek = pulse(.03, .19, .44, .88)
+        return dict(twitch=nose, squint=.35*cheek, lidR=.26*cheek, lidL=.12*cheek,
+                    browInner=-.25*cheek, smileAsym=-.15*cheek, pitch=-.06*nose)
+    if kind == "wink":
+        eye, grin = pulse(.09, .24, .46, .72), pulse(0, .34, .58, 1.24)
+        return dict(lidR=eye, squint=.19*grin, browAsym=.30*grin, smile=.33*grin,
+                    smileAsym=-.26*grin, roll=-.037*grin, pitch=.08*eye)
+    if kind == "yawn":
+        inhale, jaw = pulse(0, .68, 1.84, 2.98), pulse(.22, 1.43, 1.87, 2.94)
+        squeeze, exhale = pulse(.46, 1.25, 2.08, 3.22), pulse(2.16, 2.93, 3.03, 3.65)
+        return dict(mouthOpen=.91*jaw, round=.77*inhale, lidR=squeeze, lidL=squeeze, squint=.34*squeeze,
+                    browInner=.31*inhale, browRaise=.22*inhale, pitch=-.35*inhale+.17*exhale,
+                    breath=.86*inhale, smile=.15*exhale)
+    dip, lift = pulse(.08, .39, .43, .95), pulse(.50, .81, .86, 1.14)
+    return dict(pitch=.31*dip-.09*lift, lidR=.33*dip, lidL=.33*dip, smile=.21*pulse(.12, .53, .70, 1.14))
+
+
 class Animator:
     """Kaia's moods, blinks, glances and breath; her mouth, when she speaks."""
 
@@ -371,6 +430,7 @@ class Animator:
         self.reactions: list = []
         self.look = None
         self.talking = 0.0
+        self.gesture = None
 
     def set_mood(self, name, snap=False):
         self.mood = name
@@ -382,6 +442,12 @@ class Animator:
                 s.v = 0.0
 
     def react(self, kind, strength=1.0):
+        if kind in GESTURES:
+            if not self.gesture and self.talking <= 0:
+                self.gesture = (kind, self.time, strength)
+                if kind == "wink":
+                    self.blink_next = max(self.blink_next, self.time + 1)
+            return
         R = {"hit": dict(dur=0.45, squint=0.8, browInner=-0.8, smile=-0.4, yaw_kick=0.6),
              "smile": dict(dur=1.2, smile=0.8, squint=0.4, browRaise=0.2),
              "surprise": dict(dur=1.0, wide=0.9, browRaise=0.8, mouthOpen=0.2),
@@ -466,6 +532,16 @@ class Animator:
             if r["t"] < r["dur"]:
                 keep.append(r)
         self.reactions = keep
+        if self.gesture:
+            kind, start, strength = self.gesture
+            if self.talking > 0:
+                strength = max(0, strength - dt / .15)
+                self.gesture = (kind, start, strength)
+            if not strength or self.time - start >= GESTURES[kind]:
+                self.gesture = None
+            else:
+                for k, v in gesture_pose(kind, self.time - start).items():
+                    add[k] = add.get(k, 0) + strength * v
         A = lambda k: add.get(k, 0.0)  # noqa: E731
         S = lambda k: self.springs[k].x  # noqa: E731
         self.breath += dt * math.pi * 2 * P_["breathRate"]
@@ -493,14 +569,17 @@ class Animator:
         gx, gy = (spring.x for spring in self.fixation)
         base_lid = max(0.0, min(1.0, S("lid") + gy * 0.17 - A("wide") * 0.1 + S("squint") * 0.12))
         lid = base_lid + (1 - base_lid) * blink
+        asym = S("lidAsym") * (1 - blink)
+        lid_r = lid + asym + (1 - lid - asym) * A("lidR")
+        lid_l = lid - asym + (1 - lid + asym) * A("lidL")
         talk = self.mouth["open"].x
         self.flow += dt * 6 * (S("flowSpeed") + A("flowSpeed"))
         return dict(
             browRaise=S("browRaise") + A("browRaise"), browInner=S("browInner") + A("browInner"),
-            browAsym=S("browAsym"), lidR=min(1.0, max(0.0, lid + S("lidAsym") * (1 - blink))),
-            lidL=min(1.0, max(0.0, lid - S("lidAsym") * (1 - blink))), wide=S("wide") + A("wide"), squint=S("squint") + A("squint"),
+            browAsym=S("browAsym") + A("browAsym"), twitch=A("twitch"), lidR=min(1.0, max(0.0, lid_r)),
+            lidL=min(1.0, max(0.0, lid_l)), wide=S("wide") + A("wide"), squint=S("squint") + A("squint"),
             smile=S("smile") + A("smile"), spread=self.mouth["spread"].x,
-            smileAsym=S("smileAsym"), mouthOpen=max(0.0, min(1.0, S("mouthOpen") + A("mouthOpen") + min(TALK_MAX, talk * 0.8))),
-            round=max(0.0, min(1.0, self.mouth["round"].x)),
-            gazeX=gx, gazeY=gy, roll=S("roll") + sway_roll, yaw=S("yaw") + sway_yaw, pitch=S("pitch") + sway_pitch,
-            breath=breath, glow=max(0.0, S("glow") + A("glow")), flowPhase=self.flow, flowDir=S("flowDir"))
+            smileAsym=S("smileAsym") + A("smileAsym"), mouthOpen=max(0.0, min(1.0, S("mouthOpen") + A("mouthOpen") + min(TALK_MAX, talk * 0.8))),
+            round=max(0.0, min(1.0, max(A("round"), self.mouth["round"].x))),
+            gazeX=gx, gazeY=gy, roll=S("roll") + sway_roll + A("roll"), yaw=S("yaw") + sway_yaw, pitch=S("pitch") + sway_pitch + A("pitch"),
+            breath=breath + A("breath"), glow=max(0.0, S("glow") + A("glow")), flowPhase=self.flow, flowDir=S("flowDir"))

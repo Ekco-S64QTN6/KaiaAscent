@@ -74,6 +74,7 @@ class Codec:
         if mood in ("happy", "warm", "smirk"):
             self.anim.react("smile", 0.5)
         self.line_t = 0.0
+        self.quiet = 0.0
         # the first line waits for the channel to open
         self.speech = Speech(lid, txt, self.audio, delay=max(0.0, 0.45 - self.t))
 
@@ -124,6 +125,14 @@ class Codec:
                 self.done = True
         elif self.speech:
             self.speech.update(dt, self.anim, fast)
+            # If the player lingers on a finished line, let the expression
+            # follow her delivery once. Leave tense scenes alone.
+            if not self.speech.busy() and not fast:
+                if self.quiet < 1.8 <= self.quiet + dt:
+                    cue = {"smirk": "wink", "curious": "twitch", "warm": "nod"}.get(self.anim.mood)
+                    if cue:
+                        self.anim.react(cue)
+                self.quiet += dt
         self.state = self.anim.update(dt)
         amp = self.state["mouthOpen"]
         self.wave = np.roll(self.wave, -3)

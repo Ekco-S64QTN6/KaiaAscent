@@ -45,3 +45,47 @@ def test_spring_motion_is_independent_of_frame_size():
     for _ in range(6):
         fast.step(30, 1 / 60)
     np.testing.assert_allclose([slow.x, slow.v], [fast.x, fast.v])
+
+
+def test_gestures_reach_the_render_and_relax_before_dialogue():
+    portrait = Portrait(240, 240)
+    actor = Animator(4)
+    actor.react("twitch")
+    s = actor.update(.1)
+    assert s["twitch"] > .9
+    twitch = portrait.render(s, 0) - portrait.render(dict(s, twitch=0), 0)
+    assert np.max(np.abs(twitch[..., 0])) > .05
+    np.testing.assert_allclose(twitch[:50], 0, atol=1e-5)
+    for _ in range(9):
+        actor.update(.1)
+    actor.react("wink")
+    for _ in range(3):
+        s = actor.update(.1)
+    assert s["lidR"] == 1 and s["lidL"] < .2
+    for _ in range(11):
+        actor.update(.1)
+    actor.react("yawn")
+    for _ in range(15):
+        s = actor.update(.1)
+    assert s["mouthOpen"] > .85 and s["lidL"] == s["lidR"] == 1
+    actor.speak_char((0, 0, 0))
+    actor.update(.1)
+    assert actor.update(.1)["mouthOpen"] < .01
+    assert actor.gesture is None
+
+
+def test_codec_waits_until_a_line_finishes_before_a_follow_up_wink():
+    from kaia_ascent.ui.codec import Codec
+
+    scene = Codec([("silent", "smirk", "Hold on. " * 18)], seed=12)
+    for _ in range(26):
+        scene.update(.1)
+    assert scene.typing() and scene.anim.gesture is None
+    scene.next()
+    for _ in range(21):
+        scene.update(.1)
+    assert scene.anim.gesture[0] == "wink"
+    assert scene.state["lidR"] == 1
+    for _ in range(24):
+        scene.update(.1)
+    assert scene.anim.gesture is None
